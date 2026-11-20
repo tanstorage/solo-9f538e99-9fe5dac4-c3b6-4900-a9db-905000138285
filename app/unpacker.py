@@ -19,6 +19,12 @@ Guarantees provided by this module:
   outside the per-request rootfs directory;
 * any missing blob, corruption or illegal path raises :class:`UnpackError`
   and the whole request fails -- no partial filesystem is produced.
+
+The layer-stacking half of this module (:func:`apply_layers`) is shared
+with the ``/verify-deb`` endpoint.  Callers may pass a :class:`LayerJournal`
+observer to record, for every rootfs path, after which layer its content
+state actually changed -- without ever rescanning the whole tree or
+replaying layers.
 """
 
 from __future__ import annotations
@@ -247,7 +253,7 @@ def load_and_verify(layout_dir, workdir):
 # ---------------------------------------------------------------------------
 
 
-def _resolve_within(root, relpath):
+def resolve_within(root, relpath):
     """Resolve *relpath* against *root*, following existing symlinks.
 
     The returned absolute path is guaranteed to live inside *root*.
@@ -308,16 +314,103 @@ def _check_link_target(root, dest_dir_abs, linkname):
 
 
 # ---------------------------------------------------------------------------
+# layer journal (optional observer used by /verify-deb for layer attribution)
+# ---------------------------------------------------------------------------
+
+_ABSENT = ("absent",)
+_OTHER = ("other",)
+
+
+class LayerJournal:
+    """Records content-relevant state changes per rootfs path, layer by layer.
+
+    A state is one of ``("reg", sha256_hex)`` (regular file with that
+    content), ``("other",)`` (dir/symlink/device/...) or ``("absent",)``.
+    Only *actual* changes are tracked: a path appears in ``history`` only
+    for layers at whose end its state differed from the previous layer end.
+    Deleting and re-adding byte-identical content within one layer therefore
+    leaves no trace, and nothing is ever rescanned -- removals walk only the
+    subtree actually being deleted, writes only hash the bytes being written.
+    """
+
+    def __init__(self, rootfs):
+        self._rootfs = rootfs
+        self.state = {}    # rel path -> current state
+        self.history = {}  # rel path -> [(layer_no, state)], actual changes
+        self._touched = {}  # rel path -> state at the start of this layer
+        self._layer = 0
+
+    def _set(self, abs_path, new):
+        rel = os.path.relpath(abs_path, self._rootfs)
+        if rel not in self._touched:
+            self._touched[rel] = self.state.get(rel, _ABSENT)
+        self.state[rel] = new
+
+    def written_reg(self, abs_path, sha256_hex):
+        self._set(abs_path, ("reg", sha256_hex))
+
+    def written_other(self, abs_path):
+        self._set(abs_path, _OTHER)
+
+    def written_hardlink(self, abs_path, src_abs):
+        src_rel = os.path.relpath(src_abs, self._rootfs)
+        st = self.state.get(src_rel, _OTHER)
+        self._set(abs_path, st if st[0] == "reg" else _OTHER)
+
+    def removed(self, abs_path):
+        if os.path.isdir(abs_path) and not os.path.islink(abs_path):
+            for dirpath, dirnames, filenames in os.walk(abs_path):
+                for name in dirnames + filenames:
+                    self._set(os.path.join(dirpath, name), _ABSENT)
+        self._set(abs_path, _ABSENT)
+
+    def end_layer(self):
+        self._layer += 1
+        for rel, old in self._touched.items():
+            new = self.state[rel]
+            if new != old:
+                self.history.setdefault(rel, []).append((self._layer, new))
+        self._touched.clear()
+
+
+def first_divergence_layer(history_entries, sha256_hex, layer_count):
+    """First layer (1-based) at whose end the path stopped being consistent.
+
+    *history_entries* are the ordered ``(layer_no, state)`` actual changes
+    for the finally located path, *sha256_hex* the expected content hash of
+    the regular file.  "Consistent" means: at the end of that layer the path
+    was a regular file with exactly this content.  Returns the layer number
+    right after the last consistent layer end, or ``None`` when the path
+    never matched (and also when it still matches at the final layer, in
+    which case there is nothing to explain).
+    """
+    want = ("reg", sha256_hex)
+    last_ok = None
+    for i, (layer, state) in enumerate(history_entries):
+        run_end = (
+            history_entries[i + 1][0] - 1 if i + 1 < len(history_entries)
+            else layer_count
+        )
+        if state == want:
+            last_ok = run_end
+    if last_ok is None or last_ok >= layer_count:
+        return None
+    return last_ok + 1
+
+
+# ---------------------------------------------------------------------------
 # filesystem mutation helpers
 # ---------------------------------------------------------------------------
 
 
-def _remove_existing(path):
+def _remove_existing(path, observer=None):
     """Delete *path* (file/symlink/dir tree) if it exists."""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return
+    if observer is not None:
+        observer.removed(path)
     if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
         shutil.rmtree(path)
     else:
@@ -344,18 +437,20 @@ def _apply_meta(path, member, is_link):
         pass
 
 
-def _apply_entry(tf, member, rel, rootfs, dir_meta):
-    dest = _resolve_within(rootfs, rel)
+def _apply_entry(tf, member, rel, rootfs, dir_meta, observer=None):
+    dest = resolve_within(rootfs, rel)
     parent = os.path.dirname(dest)
 
     if member.isdir():
         if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isdir(dest)):
-            _remove_existing(dest)
+            _remove_existing(dest, observer)
         os.makedirs(dest, exist_ok=True)
         # Directory metadata is applied only after all layers are unpacked,
         # so restrictive modes cannot break writes into this directory and
         # later entries still update its mtime.
         dir_meta[dest] = (member.mode & 0o7777, member.mtime, member.uid, member.gid)
+        if observer is not None:
+            observer.written_other(dest)
         return
 
     os.makedirs(parent, exist_ok=True)
@@ -365,50 +460,68 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
         if src is None:
             raise UnpackError(f"cannot read file entry {rel!r}")
         if os.path.isdir(dest) and not os.path.islink(dest):
-            _remove_existing(dest)
+            _remove_existing(dest, observer)
         # Write to a temp file and rename: replacing one end of a hardlink
         # pair must leave the other end's bytes untouched.
         fd, tmp = tempfile.mkstemp(dir=parent, prefix=".unpack-")
         try:
             with os.fdopen(fd, "wb") as out:
-                shutil.copyfileobj(src, out, CHUNK)
+                if observer is None:
+                    shutil.copyfileobj(src, out, CHUNK)
+                    digest = None
+                else:
+                    h = hashlib.sha256()
+                    for blk in iter(lambda: src.read(CHUNK), b""):
+                        h.update(blk)
+                        out.write(blk)
+                    digest = h.hexdigest()
             os.replace(tmp, dest)
         finally:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
         _apply_meta(dest, member, is_link=False)
+        if observer is not None:
+            observer.written_reg(dest, digest)
     elif member.issym():
         _check_link_target(rootfs, parent, member.linkname)
-        _remove_existing(dest)
+        _remove_existing(dest, observer)
         os.symlink(member.linkname, dest)
         _apply_meta(dest, member, is_link=True)
+        if observer is not None:
+            observer.written_other(dest)
     elif member.islnk():
         tparts = _normalize_archive_name(member.linkname, f"hardlink target of {rel!r}")
         if not tparts:
             raise UnpackError(f"hardlink {rel!r}: empty target")
-        src = _resolve_within(rootfs, "/".join(tparts))
+        src = resolve_within(rootfs, "/".join(tparts))
         if not os.path.lexists(src):
             raise UnpackError(
                 f"hardlink {rel!r}: target {member.linkname!r} not found in rootfs"
             )
-        _remove_existing(dest)
+        _remove_existing(dest, observer)
         try:
             os.link(src, dest, follow_symlinks=False)
         except OSError as e:
             raise UnpackError(f"hardlink {rel!r}: {e}")
         _apply_meta(dest, member, is_link=False)
+        if observer is not None:
+            observer.written_hardlink(dest, src)
     elif member.isfifo():
-        _remove_existing(dest)
+        _remove_existing(dest, observer)
         os.mkfifo(dest, member.mode & 0o7777)
         _apply_meta(dest, member, is_link=False)
+        if observer is not None:
+            observer.written_other(dest)
     elif member.ischr() or member.isblk():
-        _remove_existing(dest)
+        _remove_existing(dest, observer)
         mode = (stat.S_IFCHR if member.ischr() else stat.S_IFBLK) | (member.mode & 0o7777)
         try:
             os.mknod(dest, mode, os.makedev(member.devmajor, member.devminor))
         except PermissionError:
             return  # device nodes need privileges; skip when unprivileged
         _apply_meta(dest, member, is_link=False)
+        if observer is not None:
+            observer.written_other(dest)
     else:
         raise UnpackError(f"unsupported entry type {member.type!r} for {rel!r}")
 
@@ -418,7 +531,7 @@ def _apply_entry(tf, member, rel, rootfs, dir_meta):
 # ---------------------------------------------------------------------------
 
 
-def apply_layer(tar_path, rootfs, dir_meta):
+def apply_layer(tar_path, rootfs, dir_meta, observer=None):
     try:
         tf = tarfile.open(tar_path, "r:")
     except (tarfile.TarError, OSError) as e:
@@ -452,20 +565,20 @@ def apply_layer(tar_path, rootfs, dir_meta):
         # so a marker can never delete same-layer content regardless of its
         # position inside the layer tar.
         for target in deletions:
-            p = _resolve_within(rootfs, "/".join(target))
-            _remove_existing(p)
+            p = resolve_within(rootfs, "/".join(target))
+            _remove_existing(p, observer)
             _drop_dir_meta(dir_meta, p, include_self=True)
         for d in opaque_dirs:
-            p = _resolve_within(rootfs, "/".join(d)) if d else rootfs
+            p = resolve_within(rootfs, "/".join(d)) if d else rootfs
             if os.path.isdir(p):
                 for child in os.listdir(p):
-                    _remove_existing(os.path.join(p, child))
+                    _remove_existing(os.path.join(p, child), observer)
             _drop_dir_meta(dir_meta, p, include_self=False)
 
         # Phase 2: write this layer's new content in tar order.
         for m, parts in entries:
             try:
-                _apply_entry(tf, m, "/".join(parts), rootfs, dir_meta)
+                _apply_entry(tf, m, "/".join(parts), rootfs, dir_meta, observer)
             except UnpackError:
                 raise
             except (OSError, ValueError, tarfile.TarError) as e:
@@ -559,10 +672,13 @@ def build_rootfs_tar(rootfs, out_path):
 # ---------------------------------------------------------------------------
 
 
-def unpack_image(upload_path, workdir):
-    """Unpack the uploaded layout tar; return the path of the rootfs.tar.
+def apply_layers(upload_path, workdir, observer=None):
+    """Verify the uploaded layout tar and stack all layers.
 
-    Raises UnpackError on any problem; nothing is returned in that case.
+    Returns ``(rootfs_path, layer_count)``.  When *observer* (a
+    :class:`LayerJournal`) is given, every content-relevant change is
+    journaled per layer; ``/unpack`` passes ``None`` and pays nothing.
+    Raises UnpackError on any problem; no partial filesystem is produced.
     """
     layout_dir = os.path.join(workdir, "layout")
     os.makedirs(layout_dir)
@@ -573,9 +689,19 @@ def unpack_image(upload_path, workdir):
     os.makedirs(rootfs)
     dir_meta = {}
     for tar_path in layer_tars:
-        apply_layer(tar_path, rootfs, dir_meta)
+        apply_layer(tar_path, rootfs, dir_meta, observer)
+        if observer is not None:
+            observer.end_layer()
     _apply_deferred_dir_meta(dir_meta)
+    return rootfs, len(layer_tars)
 
+
+def unpack_image(upload_path, workdir):
+    """Unpack the uploaded layout tar; return the path of the rootfs.tar.
+
+    Raises UnpackError on any problem; nothing is returned in that case.
+    """
+    rootfs, _ = apply_layers(upload_path, workdir)
     out_path = os.path.join(workdir, "rootfs.tar")
     build_rootfs_tar(rootfs, out_path)
     return out_path
